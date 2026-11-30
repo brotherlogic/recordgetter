@@ -16,10 +16,18 @@ import (
 )
 
 type testVal struct {
-	scheme *pbrv.GetSchemeResponse
+	scheme  *pbrv.GetSchemeResponse
+	schemes map[string]*pbrv.GetSchemeResponse
+	errs    map[string]error
 }
 
 func (t *testVal) getScheme(ctx context.Context, name string) (*pbrv.GetSchemeResponse, error) {
+	if err, ok := t.errs[name]; ok && err != nil {
+		return nil, err
+	}
+	if sc, ok := t.schemes[name]; ok && sc != nil {
+		return sc, nil
+	}
 	if t.scheme != nil {
 		return t.scheme, nil
 	}
