@@ -429,12 +429,12 @@ func (s *Server) dateFine(rc *pbrc.Record, t time.Time, state *pbrg.State) bool 
 	return rc.GetRelease().GetFolderId() != 3386035
 }
 
-func (s *Server) getVeryOld(ctx context.Context, typ pb.RequestType) (*pbrc.Record, error) {
+func (s *Server) getFromScheme(ctx context.Context, typ pb.RequestType, name string) (*pbrc.Record, error) {
 	if typ != pb.RequestType_DEFAULT {
 		return nil, nil
 	}
 
-	scheme, err := s.val.getScheme(ctx, "very_old_twelves")
+	scheme, err := s.val.getScheme(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -583,10 +583,17 @@ func (s *Server) getReleaseFromPile(ctx context.Context, state *pbrg.State, t ti
 	}
 
 	//P-V is for funsies
-	rec, err := s.getVeryOld(ctx, typ)
+	rec, err := s.getFromScheme(ctx, typ, "very_old_twelves")
 	s.CtxLog(ctx, fmt.Sprintf("VERY OLD %v %v", rec, err))
 	if (err != nil || rec != nil) && s.validate(rec, typ) && s.dateFine(rec, t, state) {
 		s.CtxLog(ctx, "PICKED VERY OLD")
+		return rec, err
+	}
+
+	rec, err = s.getFromScheme(ctx, typ, "fill_package_score")
+	s.CtxLog(ctx, fmt.Sprintf("FILL PACKAGE SCORE %v %v", rec, err))
+	if (err != nil || rec != nil) && s.validate(rec, typ) && s.dateFine(rec, t, state) {
+		s.CtxLog(ctx, "PICKED FILL PACKAGE SCORE")
 		return rec, err
 	}
 

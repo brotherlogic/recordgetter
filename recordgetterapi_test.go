@@ -10,6 +10,7 @@ import (
 	pbgd "github.com/brotherlogic/godiscogs/proto"
 	pbrc "github.com/brotherlogic/recordcollection/proto"
 	pb "github.com/brotherlogic/recordgetter/proto"
+	pbrv "github.com/brotherlogic/recordvalidator/proto"
 )
 
 type testGetter struct {
@@ -644,5 +645,141 @@ func TestCassetteNotPickedForSevenInch(t *testing.T) {
 	}
 	if rec == nil || rec.GetRelease().GetInstanceId() != 2 {
 		t.Fatalf("Expected PIC 7\" (ID 2) to be picked instead of cassette, got: %v", rec)
+	}
+}
+
+func TestGetFromDefaultValidatorSchemes(t *testing.T) {
+	testTime := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+
+	setupServer := func() *Server {
+		s := InitTestServer()
+		records := map[int64]*pbrc.Record{
+			1: makeVinylRecord(1, pbrc.ReleaseMetadata_PRE_HIGH_SCHOOL, pbrc.ReleaseMetadata_FILE_12_INCH),
+			2: makeVinylRecord(2, pbrc.ReleaseMetadata_IN_COLLECTION, pbrc.ReleaseMetadata_FILE_12_INCH),
+			3: makeVinylRecord(3, pbrc.ReleaseMetadata_IN_COLLECTION, pbrc.ReleaseMetadata_FILE_12_INCH),
+			4: makeDigitalRecord(4, pbrc.ReleaseMetadata_UNLISTENED),
+		}
+		categoryIDs := map[pbrc.ReleaseMetadata_Category][]int64{
+			pbrc.ReleaseMetadata_PRE_HIGH_SCHOOL: {1},
+			pbrc.ReleaseMetadata_UNLISTENED:      {4},
+		}
+		s.rGetter = &priorityTestGetter{
+			records:     records,
+			categoryIDs: categoryIDs,
+		}
+		return s
+	}
+
+	// 1. Both very_old_twelves and fill_package_score have valid picks: very_old_twelves wins.
+	s := setupServer()
+	s.val = &testVal{
+		schemes: map[string]*pbrv.GetSchemeResponse{
+			"very_old_twelves":   {Scheme: &pbrv.Scheme{CurrentPick: 2}},
+			"fill_package_score": {Scheme: &pbrv.Scheme{CurrentPick: 3}},
+		},
+	}
+	rec, err := s.getReleaseFromPile(context.Background(), &pb.State{CattypeCount: make(map[string]int32)}, testTime, pb.RequestType_DEFAULT)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 2 {
+		t.Fatalf("Expected very_old_twelves (ID 2), got: %v", rec)
+	}
+
+	// 2a. very_old_twelves errors while fill_package_score has a valid pick: fill_package_score wins.
+	s = setupServer()
+	s.val = &testVal{
+		errs: map[string]error{
+			"very_old_twelves": fmt.Errorf("scheme error"),
+		},
+		schemes: map[string]*pbrv.GetSchemeResponse{
+			"fill_package_score": {Scheme: &pbrv.Scheme{CurrentPick: 3}},
+		},
+	}
+	rec, err = s.getReleaseFromPile(context.Background(), &pb.State{CattypeCount: make(map[string]int32)}, testTime, pb.RequestType_DEFAULT)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 3 {
+		t.Fatalf("Expected fill_package_score (ID 3) when very_old_twelves errors, got: %v", rec)
+	}
+
+	// 2b. very_old_twelves has CurrentPick 0 while fill_package_score has a valid pick: fill_package_score wins.
+	s = setupServer()
+	s.val = &testVal{
+		schemes: map[string]*pbrv.GetSchemeResponse{
+			"very_old_twelves":   {Scheme: &pbrv.Scheme{CurrentPick: 0}},
+			"fill_package_score": {Scheme: &pbrv.Scheme{CurrentPick: 3}},
+		},
+	}
+	rec, err = s.getReleaseFromPile(context.Background(), &pb.State{CattypeCount: make(map[string]int32)}, testTime, pb.RequestType_DEFAULT)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 3 {
+		t.Fatalf("Expected fill_package_score (ID 3) when very_old_twelves CurrentPick is 0, got: %v", rec)
+	}
+
+	// 3a. fill_package_score fails validate (OutOfPlay = true): falls through to PRE_HIGH_SCHOOL.
+	s = setupServer()
+	outOfPlay := true
+	s.rGetter.(*priorityTestGetter).records[3].Metadata.OutOfPlay = &outOfPlay
+	s.val = &testVal{
+		schemes: map[string]*pbrv.GetSchemeResponse{
+			"fill_package_score": {Scheme: &pbrv.Scheme{CurrentPick: 3}},
+		},
+	}
+	rec, err = s.getReleaseFromPile(context.Background(), &pb.State{CattypeCount: make(map[string]int32)}, testTime, pb.RequestType_DEFAULT)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 1 {
+		t.Fatalf("Expected fallthrough to PRE_HIGH_SCHOOL (ID 1) when OutOfPlay=true, got: %v", rec)
+	}
+
+	// 3b. fill_package_score fails dateFine (BoxState = IN_THE_BOX): falls through to PRE_HIGH_SCHOOL.
+	s = setupServer()
+	s.rGetter.(*priorityTestGetter).records[3].Metadata.BoxState = pbrc.ReleaseMetadata_IN_THE_BOX
+	s.val = &testVal{
+		schemes: map[string]*pbrv.GetSchemeResponse{
+			"fill_package_score": {Scheme: &pbrv.Scheme{CurrentPick: 3}},
+		},
+	}
+	rec, err = s.getReleaseFromPile(context.Background(), &pb.State{CattypeCount: make(map[string]int32)}, testTime, pb.RequestType_DEFAULT)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 1 {
+		t.Fatalf("Expected fallthrough to PRE_HIGH_SCHOOL (ID 1) when BoxState=IN_THE_BOX, got: %v", rec)
+	}
+
+	// 3c. fill_package_score errors: falls through to PRE_HIGH_SCHOOL.
+	s = setupServer()
+	s.val = &testVal{
+		errs: map[string]error{
+			"fill_package_score": fmt.Errorf("scheme error"),
+		},
+	}
+	rec, err = s.getReleaseFromPile(context.Background(), &pb.State{CattypeCount: make(map[string]int32)}, testTime, pb.RequestType_DEFAULT)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 1 {
+		t.Fatalf("Expected fallthrough to PRE_HIGH_SCHOOL (ID 1) on scheme error, got: %v", rec)
+	}
+
+	// 4. RequestType_DIGITAL ignores fill_package_score and uses normal digital priority.
+	s = setupServer()
+	s.val = &testVal{
+		schemes: map[string]*pbrv.GetSchemeResponse{
+			"fill_package_score": {Scheme: &pbrv.Scheme{CurrentPick: 3}},
+		},
+	}
+	rec, err = s.getReleaseFromPile(context.Background(), &pb.State{CattypeCount: make(map[string]int32)}, testTime, pb.RequestType_DIGITAL)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 4 {
+		t.Fatalf("Expected DIGITAL UNLISTENED (ID 4), got: %v", rec)
 	}
 }
