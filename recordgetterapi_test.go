@@ -450,7 +450,6 @@ func TestGetFromDefaultPriorityOrder(t *testing.T) {
 	expectedOrder := []int64{3, 4, 5, 6, 1, 2, 7, 8, 9, 10}
 	state := &pb.State{CattypeCount: make(map[string]int32)}
 
-	// Ensure time is set to a non-December month for testing STAGED_TO_SELL
 	testTime := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
 
 	for _, expectedID := range expectedOrder {
@@ -471,6 +470,53 @@ func TestGetFromDefaultPriorityOrder(t *testing.T) {
 			}
 		}
 		s.rGetter.(*priorityTestGetter).categoryIDs[cat] = remaining
+	}
+}
+
+func TestGetFromDefaultStagedToSellInDecember(t *testing.T) {
+	s := InitTestServer()
+
+	records := map[int64]*pbrc.Record{
+		7: makeVinylRecord(7, pbrc.ReleaseMetadata_STAGED_TO_SELL, pbrc.ReleaseMetadata_FILE_12_INCH),
+		8: makeVinylRecord(8, pbrc.ReleaseMetadata_STAGED_TO_SELL, pbrc.ReleaseMetadata_FILE_7_INCH),
+	}
+
+	categoryIDs := map[pbrc.ReleaseMetadata_Category][]int64{
+		pbrc.ReleaseMetadata_STAGED_TO_SELL: {7, 8},
+	}
+
+	s.rGetter = &priorityTestGetter{
+		records:     records,
+		categoryIDs: categoryIDs,
+	}
+
+	state := &pb.State{
+		CattypeCount: map[string]int32{
+			fmt.Sprintf("%v%v", pbrc.ReleaseMetadata_PRE_HIGH_SCHOOL, pbrc.ReleaseMetadata_FILE_12_INCH):   1,
+			fmt.Sprintf("%v%v", pbrc.ReleaseMetadata_PRE_HIGH_SCHOOL, pbrc.ReleaseMetadata_FILE_7_INCH):    1,
+			fmt.Sprintf("%v%v", pbrc.ReleaseMetadata_PRE_IN_COLLECTION, pbrc.ReleaseMetadata_FILE_12_INCH): 1,
+			fmt.Sprintf("%v%v", pbrc.ReleaseMetadata_PRE_IN_COLLECTION, pbrc.ReleaseMetadata_FILE_7_INCH):  1,
+		},
+	}
+
+	testTime := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+
+	rec, err := s.getReleaseFromPile(context.Background(), state, testTime, pb.RequestType_DEFAULT)
+	if err != nil {
+		t.Fatalf("Unexpected error picking 12\" STAGED_TO_SELL in December: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 7 {
+		t.Fatalf("Expected record ID 7, got: %v", rec)
+	}
+
+	s.rGetter.(*priorityTestGetter).categoryIDs[pbrc.ReleaseMetadata_STAGED_TO_SELL] = []int64{8}
+
+	rec, err = s.getReleaseFromPile(context.Background(), state, testTime, pb.RequestType_DEFAULT)
+	if err != nil {
+		t.Fatalf("Unexpected error picking 7\" STAGED_TO_SELL in December: %v", err)
+	}
+	if rec == nil || rec.GetRelease().GetInstanceId() != 8 {
+		t.Fatalf("Expected record ID 8, got: %v", rec)
 	}
 }
 
