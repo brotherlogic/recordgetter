@@ -40,6 +40,7 @@ var dialRecordGetter = func(ctx context.Context) (rgClient, func(), error) {
 
 type rcClient interface {
 	QueryRecords(ctx context.Context, in *pbrc.QueryRecordsRequest, opts ...grpc.CallOption) (*pbrc.QueryRecordsResponse, error)
+	GetRecord(ctx context.Context, in *pbrc.GetRecordRequest, opts ...grpc.CallOption) (*pbrc.GetRecordResponse, error)
 }
 
 var dialRecordCollection = func(ctx context.Context) (rcClient, func(), error) {
@@ -57,20 +58,58 @@ func fetchDigitalVersionsStatus(ctx context.Context, release *pbgd.Release) stri
 
 	client, closer, err := dialRecordCollection(ctx)
 	if err != nil {
-		return "Digital Versions: [Unavailable - error querying recordcollection]"
+		return fmt.Sprintf("Digital Versions: [Unavailable - error querying recordcollection: %v]", err)
 	}
-	defer closer()
+	if closer != nil {
+		defer closer()
+	}
 
 	var owned []int32
-	for _, dv := range release.GetDigitalVersions() {
+	if release.GetMasterId() != 0 {
+		dvSet := make(map[int32]bool, len(release.GetDigitalVersions()))
+		for _, dv := range release.GetDigitalVersions() {
+			dvSet[dv] = true
+		}
+
 		res, err := client.QueryRecords(ctx, &pbrc.QueryRecordsRequest{
-			Query: &pbrc.QueryRecordsRequest_ReleaseId{ReleaseId: dv},
+			Query: &pbrc.QueryRecordsRequest_MasterId{MasterId: release.GetMasterId()},
 		})
 		if err != nil {
-			return "Digital Versions: [Unavailable - error querying recordcollection]"
+			return fmt.Sprintf("Digital Versions: [Unavailable - error querying recordcollection: %v]", err)
 		}
-		if len(res.GetInstanceIds()) > 0 {
-			owned = append(owned, dv)
+
+		ownedSet := make(map[int32]bool)
+		for _, iid := range res.GetInstanceIds() {
+			rec, err := client.GetRecord(ctx, &pbrc.GetRecordRequest{InstanceId: iid})
+			if err != nil {
+				return fmt.Sprintf("Digital Versions: [Unavailable - error querying recordcollection: %v]", err)
+			}
+			relID := rec.GetRecord().GetRelease().GetId()
+			if relID != 0 && dvSet[relID] {
+				ownedSet[relID] = true
+			}
+		}
+
+		added := make(map[int32]bool)
+		for _, dv := range release.GetDigitalVersions() {
+			if ownedSet[dv] && !added[dv] {
+				owned = append(owned, dv)
+				added[dv] = true
+			}
+		}
+	} else {
+		added := make(map[int32]bool)
+		for _, dv := range release.GetDigitalVersions() {
+			res, err := client.QueryRecords(ctx, &pbrc.QueryRecordsRequest{
+				Query: &pbrc.QueryRecordsRequest_ReleaseId{ReleaseId: dv},
+			})
+			if err != nil {
+				return fmt.Sprintf("Digital Versions: [Unavailable - error querying recordcollection: %v]", err)
+			}
+			if len(res.GetInstanceIds()) > 0 && !added[dv] {
+				owned = append(owned, dv)
+				added[dv] = true
+			}
 		}
 	}
 
