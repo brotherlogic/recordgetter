@@ -13,6 +13,8 @@ import (
 	pbrg "github.com/brotherlogic/recordgetter/proto"
 	pbscores "github.com/brotherlogic/recordscores/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 
@@ -155,26 +157,57 @@ func TestFormatSalePrice(t *testing.T) {
 }
 
 type mockRecordCollectionClient struct {
-	records map[int32][]int64
-	err     error
+	records           map[int32][]int64
+	masterRecords     map[int32][]int64
+	instances         map[int64]*pbrc.Record
+	err               error
+	getRecordErr      error
+	masterQueryCount  int
+	releaseQueryCount int
+	getRecordCount    int
 }
 
 func (m *mockRecordCollectionClient) QueryRecords(ctx context.Context, in *pbrc.QueryRecordsRequest, opts ...grpc.CallOption) (*pbrc.QueryRecordsResponse, error) {
 	if m.err != nil {
 		return nil, m.err
 	}
-	relID := in.GetReleaseId()
-	instances := m.records[relID]
-	return &pbrc.QueryRecordsResponse{InstanceIds: instances}, nil
+	switch q := in.Query.(type) {
+	case *pbrc.QueryRecordsRequest_MasterId:
+		m.masterQueryCount++
+		return &pbrc.QueryRecordsResponse{InstanceIds: m.masterRecords[q.MasterId]}, nil
+	case *pbrc.QueryRecordsRequest_ReleaseId:
+		m.releaseQueryCount++
+		return &pbrc.QueryRecordsResponse{InstanceIds: m.records[q.ReleaseId]}, nil
+	default:
+		return &pbrc.QueryRecordsResponse{}, nil
+	}
+}
+
+func (m *mockRecordCollectionClient) GetRecord(ctx context.Context, in *pbrc.GetRecordRequest, opts ...grpc.CallOption) (*pbrc.GetRecordResponse, error) {
+	m.getRecordCount++
+	if m.getRecordErr != nil {
+		return nil, m.getRecordErr
+	}
+	return &pbrc.GetRecordResponse{Record: m.instances[in.GetInstanceId()]}, nil
 }
 
 func TestFetchDigitalVersionsStatus(t *testing.T) {
+	manyDigitalVersions := make([]int32, 37)
+	for i := range manyDigitalVersions {
+		manyDigitalVersions[i] = int32(10000 + i)
+	}
+	manyDigitalVersions[5] = 12345
+	manyDigitalVersions[20] = 67890
+
 	tests := []struct {
-		name       string
-		release    *pbgd.Release
-		mockClient *mockRecordCollectionClient
-		dialErr    error
-		expected   string
+		name               string
+		release            *pbgd.Release
+		mockClient         *mockRecordCollectionClient
+		dialErr            error
+		expected           string
+		expectedSubstrings []string
+		wantMasterQueries  int
+		wantReleaseQueries int
 	}{
 		{
 			name:     "nil release",
@@ -194,7 +227,7 @@ func TestFetchDigitalVersionsStatus(t *testing.T) {
 				DigitalVersions: []int32{101, 102},
 			},
 			dialErr:  fmt.Errorf("connection refused"),
-			expected: "Digital Versions: [Unavailable - error querying recordcollection]",
+			expected: "Digital Versions: [Unavailable - error querying recordcollection: connection refused]",
 		},
 		{
 			name: "query error",
@@ -204,7 +237,7 @@ func TestFetchDigitalVersionsStatus(t *testing.T) {
 			mockClient: &mockRecordCollectionClient{
 				err: fmt.Errorf("rpc failure"),
 			},
-			expected: "Digital Versions: [Unavailable - error querying recordcollection]",
+			expected: "Digital Versions: [Unavailable - error querying recordcollection: rpc failure]",
 		},
 		{
 			name: "none owned (0 of 2)",
@@ -214,7 +247,9 @@ func TestFetchDigitalVersionsStatus(t *testing.T) {
 			mockClient: &mockRecordCollectionClient{
 				records: map[int32][]int64{},
 			},
-			expected: "Digital Versions: None owned (0 of 2)",
+			expected:           "Digital Versions: None owned (0 of 2)",
+			wantMasterQueries:  0,
+			wantReleaseQueries: 2,
 		},
 		{
 			name: "partial owned (1 of 2)",
@@ -226,7 +261,9 @@ func TestFetchDigitalVersionsStatus(t *testing.T) {
 					12345: {999},
 				},
 			},
-			expected: "Digital Versions: Owned 1 of 2 (Owned: [12345])",
+			expected:           "Digital Versions: Owned 1 of 2 (Owned: [12345])",
+			wantMasterQueries:  0,
+			wantReleaseQueries: 2,
 		},
 		{
 			name: "full owned (2 of 2)",
@@ -239,7 +276,97 @@ func TestFetchDigitalVersionsStatus(t *testing.T) {
 					67890: {1000},
 				},
 			},
-			expected: "Digital Versions: Owned 2 of 2 (Owned: [12345, 67890])",
+			expected:           "Digital Versions: Owned 2 of 2 (Owned: [12345, 67890])",
+			wantMasterQueries:  0,
+			wantReleaseQueries: 2,
+		},
+		{
+			name: "MasterId query path: single QueryRecords call with many digital versions",
+			release: &pbgd.Release{
+				MasterId:        500,
+				DigitalVersions: manyDigitalVersions,
+			},
+			mockClient: &mockRecordCollectionClient{
+				masterRecords: map[int32][]int64{
+					500: {2001, 2002},
+				},
+				instances: map[int64]*pbrc.Record{
+					2001: {Release: &pbgd.Release{Id: 99999}}, // vinyl release not in DigitalVersions
+					2002: {Release: &pbgd.Release{Id: 12345}},
+				},
+			},
+			expected:           "Digital Versions: Owned 1 of 37 (Owned: [12345])",
+			wantMasterQueries:  1,
+			wantReleaseQueries: 0,
+		},
+		{
+			name: "MasterId query path: deduplicates multiple owned instances and preserves digital version order",
+			release: &pbgd.Release{
+				MasterId:        500,
+				DigitalVersions: []int32{12345, 67890},
+			},
+			mockClient: &mockRecordCollectionClient{
+				masterRecords: map[int32][]int64{
+					500: {3001, 3002, 3003, 3004},
+				},
+				instances: map[int64]*pbrc.Record{
+					3001: {Release: &pbgd.Release{Id: 67890}},
+					3002: {Release: &pbgd.Release{Id: 12345}},
+					3003: {Release: &pbgd.Release{Id: 12345}},
+					3004: {Release: &pbgd.Release{Id: 99999}},
+				},
+			},
+			expected:           "Digital Versions: Owned 2 of 2 (Owned: [12345, 67890])",
+			wantMasterQueries:  1,
+			wantReleaseQueries: 0,
+		},
+		{
+			name: "MasterId query path: none owned (only non-digital copy owned)",
+			release: &pbgd.Release{
+				MasterId:        500,
+				DigitalVersions: []int32{101, 102},
+			},
+			mockClient: &mockRecordCollectionClient{
+				masterRecords: map[int32][]int64{
+					500: {4001},
+				},
+				instances: map[int64]*pbrc.Record{
+					4001: {Release: &pbgd.Release{Id: 999}},
+				},
+			},
+			expected:           "Digital Versions: None owned (0 of 2)",
+			wantMasterQueries:  1,
+			wantReleaseQueries: 0,
+		},
+		{
+			name: "MasterId query error surfaces gRPC DeadlineExceeded",
+			release: &pbgd.Release{
+				MasterId:        500,
+				DigitalVersions: []int32{101, 102},
+			},
+			mockClient: &mockRecordCollectionClient{
+				err: status.Error(codes.DeadlineExceeded, "context deadline exceeded"),
+			},
+			expectedSubstrings: []string{
+				"Digital Versions: [Unavailable - error querying recordcollection: ",
+				"DeadlineExceeded",
+			},
+		},
+		{
+			name: "MasterId GetRecord error surfaces underlying error",
+			release: &pbgd.Release{
+				MasterId:        500,
+				DigitalVersions: []int32{101, 102},
+			},
+			mockClient: &mockRecordCollectionClient{
+				masterRecords: map[int32][]int64{
+					500: {5001},
+				},
+				getRecordErr: fmt.Errorf("storage timeout"),
+			},
+			expected:           "Digital Versions: [Unavailable - error querying recordcollection: storage timeout]",
+			wantMasterQueries:  1,
+			wantReleaseQueries: 0,
 		},
 	}
 
@@ -256,8 +383,23 @@ func TestFetchDigitalVersionsStatus(t *testing.T) {
 			}
 
 			got := fetchDigitalVersionsStatus(context.Background(), tc.release)
-			if got != tc.expected {
+			if len(tc.expectedSubstrings) > 0 {
+				for _, substr := range tc.expectedSubstrings {
+					if !strings.Contains(got, substr) {
+						t.Errorf("fetchDigitalVersionsStatus() = %q, want substring %q", got, substr)
+					}
+				}
+			} else if got != tc.expected {
 				t.Errorf("fetchDigitalVersionsStatus() = %q, want %q", got, tc.expected)
+			}
+
+			if tc.mockClient != nil {
+				if tc.mockClient.masterQueryCount != tc.wantMasterQueries {
+					t.Errorf("masterQueryCount = %d, want %d", tc.mockClient.masterQueryCount, tc.wantMasterQueries)
+				}
+				if tc.mockClient.releaseQueryCount != tc.wantReleaseQueries {
+					t.Errorf("releaseQueryCount = %d, want %d", tc.mockClient.releaseQueryCount, tc.wantReleaseQueries)
+				}
 			}
 		})
 	}
